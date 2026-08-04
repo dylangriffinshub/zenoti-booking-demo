@@ -1,0 +1,243 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Multi-Location Booking Middleware</title>
+<style>
+  :root {
+    --bg: #0b0d10; --panel: #14181d; --line: #232a32;
+    --text: #e8eef5; --muted: #94a3b8; --accent: #38bdf8;
+    --good: #34d399; --warn: #fbbf24; --bad: #f87171;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 15px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  }
+  .wrap { max-width: 1080px; margin: 0 auto; padding: 32px 20px 72px; }
+  h1 { font-size: 26px; margin: 0 0 6px; letter-spacing: -.02em; }
+  .sub { color: var(--muted); margin: 0 0 28px; max-width: 70ch; }
+  .note {
+    background: #131a22; border: 1px solid var(--line); border-left: 3px solid var(--accent);
+    padding: 12px 16px; border-radius: 6px; margin: 0 0 28px; color: var(--muted); font-size: 14px;
+  }
+  .controls { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-bottom: 20px; }
+  select, button {
+    background: var(--panel); color: var(--text); border: 1px solid var(--line);
+    padding: 9px 14px; border-radius: 6px; font-size: 14px; font-family: inherit;
+  }
+  button { cursor: pointer; }
+  button.primary { background: var(--accent); color: #05131c; border-color: var(--accent); font-weight: 600; }
+  button:hover { border-color: var(--accent); }
+  button:disabled { opacity: .5; cursor: default; }
+  .metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(155px, 1fr)); gap: 10px; margin-bottom: 24px; }
+  .metric { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 13px 15px; }
+  .metric .k { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .06em; }
+  .metric .v { font-size: 21px; font-weight: 650; margin-top: 3px; }
+  .metric .v.good { color: var(--good); } .metric .v.warn { color: var(--warn); }
+  .banner { padding: 11px 15px; border-radius: 6px; margin-bottom: 18px; font-size: 14px; display: none; }
+  .banner.show { display: block; }
+  .banner.ok { background: #052e22; border: 1px solid #10593f; color: #6ee7b7; }
+  .banner.err { background: #2e0d0d; border: 1px solid #7f1d1d; color: #fca5a5; }
+  table { width: 100%; border-collapse: collapse; background: var(--panel); border-radius: 8px; overflow: hidden; }
+  th, td { text-align: left; padding: 11px 14px; border-bottom: 1px solid var(--line); font-size: 14px; }
+  th { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .06em; }
+  tr:last-child td { border-bottom: none; }
+  .slot {
+    display: inline-block; background: #0e1620; border: 1px solid #24405a; color: var(--accent);
+    padding: 4px 9px; border-radius: 4px; margin: 2px 3px 2px 0; font-size: 13px; cursor: pointer;
+  }
+  .slot:hover { background: var(--accent); color: #05131c; }
+  .tag { font-size: 11px; padding: 2px 7px; border-radius: 3px; background: #1b2430; color: var(--muted); }
+  .tag.cached { background: #052e22; color: #6ee7b7; }
+  .none { color: var(--muted); font-size: 13px; }
+  .explain { margin-top: 34px; border-top: 1px solid var(--line); padding-top: 22px; color: var(--muted); font-size: 14px; }
+  .explain h2 { color: var(--text); font-size: 16px; margin: 22px 0 8px; }
+  .explain code { background: var(--panel); padding: 1px 5px; border-radius: 3px; font-size: 13px; }
+  a { color: var(--accent); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Multi-Location Booking Middleware</h1>
+  <p class="sub">
+    A Node middleware layer between a front end and a booking vendor API:
+    catalog reads, availability across every location, reserve, and a hosted
+    payment handoff. Built to show how a cross-location search stays under a
+    shared 60 calls/minute ceiling and still returns instantly.
+  </p>
+
+  <div class="note">
+    The vendor here is a simulator, not a live Zenoti account, because Zenoti keys
+    are per-account and cannot be published. It models the parts that shape the
+    integration: per-center scoping, no cross-center availability endpoint, slots
+    that go stale between read and reserve, and one shared rate limit. The
+    middleware in front of it is real: token bucket, read-through cache with
+    single-flight, and a bounded fan-out.
+  </div>
+
+  <div class="controls">
+    <select id="service"></select>
+    <select id="date">
+      <option value="2026-09-01">Sep 1</option>
+      <option value="2026-09-02">Sep 2</option>
+      <option value="2026-09-03">Sep 3</option>
+    </select>
+    <button class="primary" id="search">Search all locations</button>
+    <button id="again">Search again (warm cache)</button>
+  </div>
+
+  <div class="metrics">
+    <div class="metric"><div class="k">Locations searched</div><div class="v" id="m-loc">-</div></div>
+    <div class="metric"><div class="k">Vendor calls used</div><div class="v" id="m-calls">-</div></div>
+    <div class="metric"><div class="k">If unbounded</div><div class="v" id="m-naive">-</div></div>
+    <div class="metric"><div class="k">Response time</div><div class="v" id="m-ms">-</div></div>
+    <div class="metric"><div class="k">Cache hit rate</div><div class="v" id="m-hit">-</div></div>
+    <div class="metric"><div class="k">Budget left</div><div class="v" id="m-budget">-</div></div>
+  </div>
+
+  <div class="banner" id="banner"></div>
+
+  <table>
+    <thead>
+      <tr><th>Location</th><th>City</th><th>Source</th><th>Open times (click to book)</th></tr>
+    </thead>
+    <tbody id="rows">
+      <tr><td colspan="4" class="none">Run a search to begin.</td></tr>
+    </tbody>
+  </table>
+
+  <div class="explain">
+    <h2>Why a search costs zero vendor calls when warm</h2>
+    <p>
+      This vendor has no cross-location availability endpoint. Slots exist only
+      after a booking is created against one center, so availability is two calls
+      per location. Ten locations is 20 calls; nineteen would be 38. Against a
+      60/minute ceiling shared with every other integration, two guests searching
+      at once would exhaust it.
+    </p>
+    <p>
+      So guest reads never hit the vendor. Per-location results cache, concurrent
+      misses for the same key collapse into one upstream call, and the fan-out runs
+      through a bounded worker pool of 4 rather than one request per location. The
+      budget is capped at 45/minute, deliberately under the real ceiling, because the
+      limit is shared.
+    </p>
+
+    <h2>Stale slots are handled at the write, not the read</h2>
+    <p>
+      A cached slot is a hint. Reserve is the source of truth. Click a time, then
+      click the same time again: the second attempt returns
+      <code>409 slot_taken</code>, invalidates that location's cache, re-reads
+      availability, and returns the next open times. Without the invalidation the
+      guest retries against the same stale list and fails repeatedly.
+    </p>
+
+    <h2>Payment never touches this origin</h2>
+    <p>
+      A successful reserve returns a hosted payment session URL. Card entry happens
+      on the vendor's page, so no card data crosses this server, keeping the merchant
+      in SAQ A rather than SAQ A-EP. No endpoint here accepts a card number.
+    </p>
+
+    <h2>Source</h2>
+    <p>
+      <a href="https://github.com/dylangriffinshub/zenoti-booking-demo" target="_blank" rel="noopener">
+        github.com/dylangriffinshub/zenoti-booking-demo</a>
+      &middot; related upstream work:
+      <a href="https://github.com/vonuyvicoo/zenoti/pull/3" target="_blank" rel="noopener">Zenoti SDK PR</a>,
+      <a href="https://github.com/Boulevard/book-sdk/pull/39" target="_blank" rel="noopener">Boulevard SDK PR</a>
+    </p>
+  </div>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+let services = [];
+
+async function loadCatalog() {
+  const r = await fetch("/api/catalog");
+  const d = await r.json();
+  services = d.services;
+  $("service").innerHTML = services
+    .map(s => `<option value="${s.id}">${s.name} &middot; $${s.price}</option>`)
+    .join("");
+}
+
+function banner(msg, kind) {
+  const el = $("banner");
+  el.className = "banner show " + kind;
+  el.textContent = msg;
+}
+
+async function search() {
+  $("search").disabled = true;
+  $("again").disabled = true;
+  const serviceId = $("service").value;
+  const date = $("date").value;
+
+  const r = await fetch(`/api/availability?serviceId=${serviceId}&date=${date}`);
+  const d = await r.json();
+
+  $("m-loc").textContent = d.meta.locationsSearched;
+  $("m-calls").textContent = d.meta.vendorCallsThisRequest;
+  $("m-calls").className = "v " + (d.meta.vendorCallsThisRequest === 0 ? "good" : "warn");
+  $("m-naive").textContent = d.meta.vendorCallsIfUnbounded;
+  $("m-ms").textContent = d.meta.elapsedMs + " ms";
+  $("m-hit").textContent = d.meta.cache.hitRate + "%";
+  $("m-budget").textContent = d.meta.rateLimit.available + " / " + d.meta.rateLimit.capacity;
+
+  if (d.nextAvailable) {
+    banner(`Next available: ${d.nextAvailable.time} at ${d.nextAvailable.name}, ${d.nextAvailable.city}`, "ok");
+  }
+
+  $("rows").innerHTML = d.locations.map(l => `
+    <tr>
+      <td>${l.name}</td>
+      <td>${l.city}</td>
+      <td><span class="tag ${l.cached ? "cached" : ""}">${l.error ? "error" : l.cached ? "cache" : "vendor"}</span></td>
+      <td>${
+        l.error ? `<span class="none">${l.error}</span>`
+        : l.slots.length === 0 ? '<span class="none">No availability</span>'
+        : l.slots.slice(0, 8).map(t =>
+            `<span class="slot" data-c="${l.centerId}" data-t="${t}">${t}</span>`).join("")
+      }</td>
+    </tr>`).join("");
+
+  document.querySelectorAll(".slot").forEach(el => {
+    el.onclick = () => reserve(el.dataset.c, el.dataset.t, serviceId, date);
+  });
+
+  $("search").disabled = false;
+  $("again").disabled = false;
+}
+
+async function reserve(centerId, time, serviceId, date) {
+  const r = await fetch(
+    `/api/reserve?centerId=${centerId}&time=${time}&serviceId=${serviceId}&date=${date}`,
+    { method: "POST" }
+  );
+  const d = await r.json();
+
+  if (r.status === 409) {
+    banner(`${d.message} Next: ${d.alternatives.join(", ") || "none today"}`, "err");
+    search();
+    return;
+  }
+
+  if (d.status === "reserved") {
+    banner(
+      `Reserved ${time}. Confirmation ${d.confirmationId}. Payment handoff: ${d.payment.redirectUrl} (${d.payment.scope})`,
+      "ok"
+    );
+    search();
+  }
+}
+
+$("search").onclick = search;
+$("again").onclick = search;
+loadCatalog();
+</script>
+</body>
+</html>

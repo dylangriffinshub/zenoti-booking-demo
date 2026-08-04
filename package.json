@@ -1,0 +1,7 @@
+{
+  "name": "zenoti-booking-demo",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Node middleware for multi-location booking: rate budget, cache, bounded fan-out, hosted payment handoff",
+  "engines": { "node": ">=18" }
+}
